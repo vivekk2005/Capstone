@@ -37,6 +37,14 @@ router.get('/overview', async (req: Request, res: Response) => {
       where: dateRange ? { sessionDate: dateRange } : undefined,
       include: {
         classroom: { select: { roomCode: true } },
+        enrollments: {
+          include: {
+            student: {
+              include: { user: { select: { fullName: true } } },
+            },
+          },
+        },
+        attendance: { select: { studentId: true, status: true } },
         _count: { select: { enrollments: true, attendance: true } },
       },
       orderBy: { sessionDate: 'asc' },
@@ -86,10 +94,36 @@ router.get('/overview', async (req: Request, res: Response) => {
 
   let totalEnrollments = 0;
   let totalAttendanceRecords = 0;
+  const studentAttendanceMap = new Map<
+    string,
+    { studentId: string; studentCode: string; fullName: string; courseBatch: string; enrolled: number; present: number }
+  >();
 
   const attendanceChart = sessions.map((s) => {
     totalEnrollments += s._count.enrollments;
     totalAttendanceRecords += s._count.attendance;
+
+    const presentIds = new Set(
+      s.attendance
+        .filter((a) => a.status === 'PRESENT' || a.status === 'LATE')
+        .map((a) => a.studentId)
+    );
+    for (const en of s.enrollments) {
+      const curr = studentAttendanceMap.get(en.studentId) || {
+        studentId: en.studentId,
+        studentCode: en.student.studentCode,
+        fullName: en.student.user.fullName,
+        courseBatch: en.student.courseBatch,
+        enrolled: 0,
+        present: 0,
+      };
+      curr.enrolled += 1;
+      if (presentIds.has(en.studentId)) {
+        curr.present += 1;
+      }
+      studentAttendanceMap.set(en.studentId, curr);
+    }
+
     return {
       name: s.title.length > 18 ? `${s.title.slice(0, 16)}..` : s.title,
       roomCode: s.classroom.roomCode,
@@ -102,6 +136,14 @@ router.get('/overview', async (req: Request, res: Response) => {
           : 0,
     };
   });
+
+  const lowAttendanceStudents = Array.from(studentAttendanceMap.values())
+    .map((st) => ({
+      ...st,
+      percentage: st.enrolled > 0 ? Math.round((st.present / st.enrolled) * 100) : 0,
+    }))
+    .filter((st) => st.enrolled > 0 && st.percentage < 75)
+    .sort((a, b) => a.percentage - b.percentage);
 
   const occupancySummary = classrooms.map((c) => {
     const latest = c.detectionResults[0];
@@ -158,12 +200,14 @@ router.get('/overview', async (req: Request, res: Response) => {
       aiEstimateFindingsCount: aiEstimateFindings.length,
       humanConfirmedIssuesCount: humanConfirmedIssues.length,
       openAlertsCount: recentAlerts.filter((a) => !a.isResolved).length,
+      lowAttendanceCount: lowAttendanceStudents.length,
     },
     charts: {
       attendanceChart,
       maintenanceChart,
     },
     occupancySummary,
+    lowAttendanceStudents,
     recentInspections: inspections,
     recentMaintenance: maintenanceTasks.slice(0, 15),
     recentAlerts,

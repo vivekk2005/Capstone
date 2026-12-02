@@ -71,6 +71,7 @@ def health_check():
         "confidence_threshold": settings.default_confidence_threshold,
         "base_model": settings.base_model_path,
         "supported_classes": vision_service.get_supported_classes(),
+        "custom_model_status": vision_service.get_custom_model_status(),
     }
 
 

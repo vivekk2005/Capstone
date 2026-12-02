@@ -1,9 +1,12 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ScanEye,
   Upload,
+  Camera,
+  RefreshCw,
+  VideoOff,
   AlertCircle,
   CheckCircle2,
   Cpu,
@@ -101,6 +104,14 @@ interface AiJobRow {
   }[];
 }
 
+interface CustomModelStatus {
+  configured: boolean;
+  loaded: boolean;
+  path: string | null;
+  mapped_classes: string[];
+  error: string | null;
+}
+
 export default function AiMonitoringPage() {
   const { user } = useAuth();
   const [classrooms, setClassrooms] = useState<ClassroomOption[]>([]);
@@ -109,12 +120,21 @@ export default function AiMonitoringPage() {
     "COMBINED"
   );
   const [threshold, setThreshold] = useState(0.35);
+  const [thresholdTouched, setThresholdTouched] = useState(false);
+  const [inputMode, setInputMode] = useState<"upload" | "webcam">("upload");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const [webcamActive, setWebcamActive] = useState(false);
+  const [webcamError, setWebcamError] = useState("");
+  const [webcamPreviewUrl, setWebcamPreviewUrl] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
 
   const [serviceStatus, setServiceStatus] = useState<{
     reachable: boolean;
     supportedClasses: string[];
+    customModelStatus?: CustomModelStatus;
     error?: string;
   } | null>(null);
 
@@ -152,7 +172,11 @@ export default function AiMonitoringPage() {
         apiFetch<{ jobs: AiJobRow[] }>("/ai/jobs"),
         apiFetch<{
           reachable: boolean;
-          details?: { supported_classes?: string[] };
+          details?: {
+            supported_classes?: string[];
+            confidence_threshold?: number;
+            custom_model_status?: CustomModelStatus;
+          };
           error?: string;
         }>("/ai/service-status"),
       ]);
@@ -164,6 +188,7 @@ export default function AiMonitoringPage() {
       setServiceStatus({
         reachable: statusRes.reachable,
         supportedClasses: statusRes.details?.supported_classes || ["PERSON", "COMPUTER", "MONITOR"],
+        customModelStatus: statusRes.details?.custom_model_status,
         error: statusRes.error,
       });
     } catch (err) {
@@ -180,7 +205,11 @@ export default function AiMonitoringPage() {
       apiFetch<{ jobs: AiJobRow[] }>("/ai/jobs"),
       apiFetch<{
         reachable: boolean;
-        details?: { supported_classes?: string[] };
+        details?: {
+          supported_classes?: string[];
+          confidence_threshold?: number;
+          custom_model_status?: CustomModelStatus;
+        };
         error?: string;
       }>("/ai/service-status"),
     ])
@@ -189,6 +218,12 @@ export default function AiMonitoringPage() {
           setClassrooms(roomsRes.classrooms);
           setSelectedRoomId((prev) => prev || roomsRes.classrooms[0]?.id || "");
           setJobs(jobsRes.jobs);
+          if (
+            !thresholdTouched &&
+            typeof statusRes.details?.confidence_threshold === "number"
+          ) {
+            setThreshold(statusRes.details.confidence_threshold);
+          }
           setServiceStatus({
             reachable: statusRes.reachable,
             supportedClasses: statusRes.details?.supported_classes || [
@@ -196,6 +231,7 @@ export default function AiMonitoringPage() {
               "COMPUTER",
               "MONITOR",
             ],
+            customModelStatus: statusRes.details?.custom_model_status,
             error: statusRes.error,
           });
         }
@@ -209,7 +245,107 @@ export default function AiMonitoringPage() {
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, thresholdTouched]);
+
+  const stopWebcamStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setWebcamActive(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopWebcamStream();
+      if (webcamPreviewUrl) {
+        URL.revokeObjectURL(webcamPreviewUrl);
+      }
+    };
+  }, [stopWebcamStream, webcamPreviewUrl]);
+
+  useEffect(() => {
+    if (webcamActive && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+    }
+  }, [webcamActive]);
+
+  const startWebcam = async () => {
+    setWebcamError("");
+    setErrorMsg("");
+    if (webcamPreviewUrl) {
+      URL.revokeObjectURL(webcamPreviewUrl);
+      setWebcamPreviewUrl(null);
+    }
+    setSelectedFile(null);
+
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setWebcamError(
+        "Webcam capture is not supported in this browser or insecure context. Please upload a snapshot file instead."
+      );
+      return;
+    }
+
+    try {
+      stopWebcamStream();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setWebcamActive(true);
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setWebcamError(
+          "Camera permission was denied. Allow browser camera access and retry, or upload a file."
+        );
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        setWebcamError("No camera device was detected on this system.");
+      } else {
+        setWebcamError(err instanceof Error ? err.message : "Unable to access camera.");
+      }
+    }
+  };
+
+  const captureSnapshot = () => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      setWebcamError("Camera feed is still initializing. Please wait a moment and try again.");
+      return;
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      setWebcamError("Failed to capture frame from webcam.");
+      return;
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          setWebcamError("Could not encode webcam snapshot.");
+          return;
+        }
+        const file = new File([blob], `webcam-snapshot-${Date.now()}.jpg`, {
+          type: "image/jpeg",
+        });
+        if (webcamPreviewUrl) URL.revokeObjectURL(webcamPreviewUrl);
+        const url = URL.createObjectURL(file);
+        setSelectedFile(file);
+        setWebcamPreviewUrl(url);
+        stopWebcamStream();
+      },
+      "image/jpeg",
+      0.92
+    );
+  };
 
   useEffect(() => {
     if (!activePreview || activePreview.mediaType !== "IMAGE") return;
@@ -416,47 +552,184 @@ export default function AiMonitoringPage() {
             <div>
               <div className="flex justify-between text-xs font-medium text-slate-700">
                 <span>Confidence Threshold</span>
-                <span className="font-mono">{threshold.toFixed(2)}</span>
+                <span className="font-mono font-semibold text-indigo-700">
+                  {threshold.toFixed(2)}
+                </span>
               </div>
               <input
                 type="range"
-                min={0.15}
-                max={0.8}
+                min={0.1}
+                max={0.95}
                 step={0.05}
                 value={threshold}
-                onChange={(e) => setThreshold(Number(e.target.value))}
+                onChange={(e) => {
+                  setThresholdTouched(true);
+                  setThreshold(Number(e.target.value));
+                }}
+                aria-label="Confidence Threshold"
                 className="mt-1.5 w-full accent-indigo-600"
               />
+              <div className="mt-0.5 flex justify-between text-[10px] text-slate-400">
+                <span>0.10 (More Sensitive)</span>
+                <span>0.95 (Strict)</span>
+              </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700">
-                Image or Short Video (JPG, PNG, WEBP, MP4, WEBM — max 25 MB)
-              </label>
-              <input
-                type="file"
-                required
-                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
-                onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
-                className="mt-1.5 block w-full rounded-lg border border-slate-300 p-2 text-xs file:mr-3 file:rounded-md file:border-0 file:bg-indigo-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-indigo-700"
-              />
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInputMode("upload");
+                    stopWebcamStream();
+                    if (webcamPreviewUrl) {
+                      URL.revokeObjectURL(webcamPreviewUrl);
+                      setWebcamPreviewUrl(null);
+                    }
+                    setWebcamError("");
+                    setSelectedFile(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-semibold transition-colors ${
+                    inputMode === "upload"
+                      ? "bg-white text-indigo-700 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Upload File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInputMode("webcam");
+                    setSelectedFile(null);
+                    setWebcamError("");
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-semibold transition-colors ${
+                    inputMode === "webcam"
+                      ? "bg-white text-indigo-700 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  Capture from Webcam
+                </button>
+              </div>
+
+              {inputMode === "upload" ? (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Image or Short Video (JPG, PNG, WEBP, MP4, WEBM — max 25 MB)
+                  </label>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
+                    onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                    className="mt-1.5 block w-full rounded-lg border border-slate-300 p-2 text-xs file:mr-3 file:rounded-md file:border-0 file:bg-indigo-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-indigo-700"
+                  />
+                </div>
+              ) : (
+                <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  {webcamError && (
+                    <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-700">
+                      <VideoOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>{webcamError}</span>
+                    </div>
+                  )}
+
+                  {webcamPreviewUrl ? (
+                    <div className="space-y-2">
+                      {/* Browser blob object URL preview of captured webcam frame */}
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={webcamPreviewUrl}
+                        alt="Captured webcam snapshot"
+                        className="h-44 w-full rounded-lg border border-slate-200 object-cover"
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-[11px] font-medium text-emerald-700">
+                          Snapshot ready for analysis
+                        </span>
+                        <button
+                          type="button"
+                          onClick={startWebcam}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          Retake
+                        </button>
+                      </div>
+                    </div>
+                  ) : webcamActive ? (
+                    <div className="space-y-2">
+                      <video
+                        ref={videoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className="h-44 w-full rounded-lg border border-slate-200 bg-slate-900 object-cover"
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={captureSnapshot}
+                          className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          <Camera className="h-3.5 w-3.5" />
+                          Capture Snapshot
+                        </button>
+                        <button
+                          type="button"
+                          onClick={stopWebcamStream}
+                          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          Stop
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={startWebcam}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-indigo-200 bg-white px-3 py-2.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+                    >
+                      <Camera className="h-4 w-4" />
+                      Enable Camera &amp; Preview
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !selectedFile}
               className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
             >
               {submitting ? "Running YOLO Inference..." : "Run AI Analysis"}
             </button>
 
-            <div className="flex items-start gap-2 rounded-lg bg-amber-50 p-3 text-[11px] text-amber-900">
-              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
-              <span>
-                AI outputs are stored strictly as estimates for staff review. Pretrained COCO
-                weights detect People, Computers, and Monitors; Projectors and Fire Extinguishers
-                require custom weights or human inspection.
-              </span>
+            <div className="space-y-1.5 rounded-lg bg-amber-50 p-3 text-[11px] text-amber-900">
+              <div className="flex items-start gap-2">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                <span>
+                  AI outputs are stored strictly as estimates for staff review. Active base classes:{" "}
+                  <strong>{serviceStatus?.supportedClasses.join(", ") || "PERSON, COMPUTER, MONITOR"}</strong>.
+                </span>
+              </div>
+              {serviceStatus?.customModelStatus?.error && (
+                <p className="pl-5 font-medium text-rose-800">
+                  Custom equipment model notice: {serviceStatus.customModelStatus.error}
+                </p>
+              )}
+              {serviceStatus?.customModelStatus &&
+                !serviceStatus.customModelStatus.loaded &&
+                !serviceStatus.customModelStatus.error && (
+                  <p className="pl-5 text-amber-800">
+                    Custom equipment weights (PROJECTOR / FIRE_EXTINGUISHER) are not configured;
+                    verify those items manually via Inspections.
+                  </p>
+                )}
             </div>
           </form>
 

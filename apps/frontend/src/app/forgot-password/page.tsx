@@ -1,14 +1,18 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { Suspense, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { KeyRound, AlertCircle, CheckCircle2 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 
-export default function ForgotPasswordPage() {
-  const [step, setStep] = useState<"request" | "reset">("request");
+function ForgotPasswordForm() {
+  const searchParams = useSearchParams();
+  const initialToken = searchParams.get("token") || "";
+
+  const [step, setStep] = useState<"request" | "reset">(initialToken ? "reset" : "request");
   const [email, setEmail] = useState("");
-  const [token, setToken] = useState("");
+  const [token, setToken] = useState(initialToken);
   const [newPassword, setNewPassword] = useState("");
   const [devPreview, setDevPreview] = useState("");
   const [message, setMessage] = useState("");
@@ -32,8 +36,8 @@ export default function ForgotPasswordPage() {
       if (res.devResetToken) {
         setDevPreview(res.devResetToken);
         setToken(res.devResetToken);
+        setStep("reset");
       }
-      setStep("reset");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to request reset");
     } finally {
@@ -52,6 +56,7 @@ export default function ForgotPasswordPage() {
         body: JSON.stringify({ token, newPassword }),
       });
       setMessage(res.message);
+      setDevPreview("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to reset password");
     } finally {
@@ -68,7 +73,7 @@ export default function ForgotPasswordPage() {
           </div>
           <h1 className="mt-4 text-2xl font-bold text-slate-900">Reset Password</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Generate a time-limited token to reset your account password.
+            Request a single-use reset link or enter your reset token to set a new password.
           </p>
         </div>
 
@@ -112,7 +117,14 @@ export default function ForgotPasswordPage() {
                 disabled={submitting}
                 className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
               >
-                {submitting ? "Generating token..." : "Request Reset Token"}
+                {submitting ? "Sending reset instructions..." : "Send Reset Link"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep("reset")}
+                className="w-full text-center text-xs font-medium text-indigo-600 hover:underline"
+              >
+                Already have a reset token?
               </button>
             </form>
           ) : (
@@ -157,5 +169,13 @@ export default function ForgotPasswordPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+export default function ForgotPasswordPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-slate-50" />}>
+      <ForgotPasswordForm />
+    </Suspense>
   );
 }

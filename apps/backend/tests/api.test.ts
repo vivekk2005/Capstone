@@ -4,19 +4,25 @@ import net from 'node:net';
 import path from 'node:path';
 import { Duplex } from 'node:stream';
 import { describe, it } from 'node:test';
-import type { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
+import nodemailer from 'nodemailer';
 import { app } from '../src/app';
+import { isSmtpConfigured, sendPasswordResetEmail } from '../src/lib/mailer';
+import { prisma } from '../src/lib/prisma';
 import { isPathInsideRoot, parseQrInput, sha256 } from '../src/lib/security';
+import { completeExpiredActiveSessions } from '../src/lib/sessionLifecycle';
 import {
   AUTH_COOKIE_NAME,
   extractToken,
   requireRole,
   signAuthToken,
 } from '../src/middleware/auth';
+import { createAuthRateLimiter } from '../src/routes/auth.routes';
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'capstone_test_secret_min_32_chars_long';
 
 class MemorySocket extends Duplex {
+  remoteAddress = '127.0.0.1';
   override _read(): void {}
   override _write(
     _chunk: Buffer | string,
@@ -27,7 +33,8 @@ class MemorySocket extends Duplex {
   }
 }
 
-async function invokeApp(
+async function invokeExpressApp(
+  targetApp: express.Express,
   urlPath: string,
   options?: {
     method?: string;
@@ -89,8 +96,19 @@ async function invokeApp(
     }) as typeof res.end;
 
     res.assignSocket(socket);
-    app(req, res);
+    targetApp(req, res);
   });
+}
+
+async function invokeApp(
+  urlPath: string,
+  options?: {
+    method?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+  }
+) {
+  return invokeExpressApp(app, urlPath, options);
 }
 
 describe('Security & QR Helper Unit Tests', () => {
@@ -203,6 +221,140 @@ describe('Auth Middleware Unit Tests', () => {
   });
 });
 
+describe('Rate Limiting, Password Reset Email & Session Lifecycle', () => {
+  it('blocks excessive requests with HTTP 429 on auth rate limiter', async () => {
+    const testApp = express();
+    testApp.use(express.json());
+    testApp.post(
+      '/limited',
+      createAuthRateLimiter(2, 'Too many attempts. Slow down.'),
+      (_req, res) => {
+        res.json({ ok: true });
+      }
+    );
+
+    const first = await invokeExpressApp(testApp, '/limited', { method: 'POST', body: {} });
+    const second = await invokeExpressApp(testApp, '/limited', { method: 'POST', body: {} });
+    const third = await invokeExpressApp(testApp, '/limited', { method: 'POST', body: {} });
+
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(third.status, 429);
+    assert.equal(third.json.error, 'Too many attempts. Slow down.');
+  });
+
+  it('sends password reset email via SMTP and handles missing/failing SMTP safely', async () => {
+    const origHost = process.env.SMTP_HOST;
+    const origUser = process.env.SMTP_USER;
+    const origPass = process.env.SMTP_PASS;
+    const origCreateTransport = nodemailer.createTransport;
+
+    try {
+      delete process.env.SMTP_HOST;
+      delete process.env.SMTP_USER;
+      delete process.env.SMTP_PASS;
+      assert.equal(isSmtpConfigured(), false);
+
+      const skippedRes = await sendPasswordResetEmail({
+        to: 'student@centreguard.local',
+        fullName: 'Aarav Verma',
+        resetUrl: 'http://localhost:3000/forgot-password?token=abc',
+      });
+      assert.deepEqual(skippedRes, { sent: false, skipped: true });
+
+      process.env.SMTP_HOST = 'smtp.example.local';
+      process.env.SMTP_USER = 'noreply@centreguard.local';
+      process.env.SMTP_PASS = 'secret-pass';
+      assert.equal(isSmtpConfigured(), true);
+
+      let sentArgs: Record<string, unknown> | null = null;
+      (nodemailer as unknown as { createTransport: unknown }).createTransport = () => ({
+        async sendMail(mailOptions: Record<string, unknown>) {
+          sentArgs = mailOptions;
+          return { messageId: 'msg-1' };
+        },
+      });
+
+      const okRes = await sendPasswordResetEmail({
+        to: 'student@centreguard.local',
+        fullName: 'Aarav Verma',
+        resetUrl: 'http://localhost:3000/forgot-password?token=token123',
+      });
+      assert.deepEqual(okRes, { sent: true });
+      assert.ok(sentArgs);
+      assert.equal((sentArgs as Record<string, unknown>).to, 'student@centreguard.local');
+
+      (nodemailer as unknown as { createTransport: unknown }).createTransport = () => ({
+        async sendMail() {
+          throw new Error('SMTP connection refused');
+        },
+      });
+
+      const failedRes = await sendPasswordResetEmail({
+        to: 'student@centreguard.local',
+        fullName: 'Aarav Verma',
+        resetUrl: 'http://localhost:3000/forgot-password?token=token123',
+      });
+      assert.equal(failedRes.sent, false);
+      assert.equal(failedRes.error, 'Email delivery failed');
+    } finally {
+      (nodemailer as unknown as { createTransport: unknown }).createTransport = origCreateTransport;
+      if (origHost !== undefined) process.env.SMTP_HOST = origHost;
+      else delete process.env.SMTP_HOST;
+      if (origUser !== undefined) process.env.SMTP_USER = origUser;
+      else delete process.env.SMTP_USER;
+      if (origPass !== undefined) process.env.SMTP_PASS = origPass;
+      else delete process.env.SMTP_PASS;
+    }
+  });
+
+  it('transitions only expired ACTIVE sessions to COMPLETED without touching SCHEDULED sessions', async () => {
+    const origUpdateMany = prisma.trainingSession.updateMany;
+    const origAuditCreate = prisma.auditLog.create;
+    const now = new Date('2026-12-02T12:00:00.000Z');
+
+    let capturedUpdateArgs: Record<string, unknown> | null = null;
+    let auditCalls = 0;
+
+    try {
+      (prisma.trainingSession as unknown as { updateMany: unknown }).updateMany = async (
+        args: Record<string, unknown>
+      ) => {
+        capturedUpdateArgs = args;
+        return { count: 2 };
+      };
+      (prisma.auditLog as unknown as { create: unknown }).create = async () => {
+        auditCalls += 1;
+        return {};
+      };
+
+      const completedCount = await completeExpiredActiveSessions(now);
+      assert.equal(completedCount, 2);
+      assert.deepEqual(capturedUpdateArgs, {
+        where: {
+          status: 'ACTIVE',
+          endTime: { lt: now },
+        },
+        data: {
+          status: 'COMPLETED',
+        },
+      });
+      assert.equal(auditCalls, 1);
+
+      // Verify zero updates avoid duplicate audit logs
+      (prisma.trainingSession as unknown as { updateMany: unknown }).updateMany = async () => ({
+        count: 0,
+      });
+      const secondRun = await completeExpiredActiveSessions(now);
+      assert.equal(secondRun, 0);
+      assert.equal(auditCalls, 1);
+    } finally {
+      (prisma.trainingSession as unknown as { updateMany: unknown }).updateMany = origUpdateMany;
+      (prisma.auditLog as unknown as { create: unknown }).create = origAuditCreate;
+    }
+  });
+});
+
 describe('HTTP API Surface, Security Headers & Auth Guards', () => {
   it('returns API metadata and helmet security headers on GET / and GET /api/health', async () => {
     const rootRes = await invokeApp('/');
@@ -217,7 +369,7 @@ describe('HTTP API Surface, Security Headers & Auth Guards', () => {
     assert.ok(['connected', 'disconnected'].includes(String(healthRes.json.database)));
   });
 
-  it('rejects malformed auth registration and login inputs with 400 before hitting DB', async () => {
+  it('rejects malformed auth registration, login, and forgot-password inputs with 400 and enforces route rate limits', async () => {
     const badRegister = await invokeApp('/api/auth/register', {
       method: 'POST',
       body: { fullName: 'A', email: 'not-an-email', password: '123' },
@@ -231,6 +383,36 @@ describe('HTTP API Surface, Security Headers & Auth Guards', () => {
     });
     assert.equal(badLogin.status, 400);
     assert.equal(typeof badLogin.json.error, 'string');
+
+    // Enforce rate limiting on forgot-password route (5/window default)
+    let rateLimitedForgot = false;
+    for (let i = 0; i < 6; i += 1) {
+      const res = await invokeApp('/api/auth/forgot-password', {
+        method: 'POST',
+        body: { email: 'invalid-email' },
+      });
+      if (res.status === 429) {
+        rateLimitedForgot = true;
+        break;
+      }
+      assert.equal(res.status, 400);
+    }
+    assert.equal(rateLimitedForgot, true);
+
+    // Enforce rate limiting on login route (10/window default; 1 bad attempt already consumed)
+    let rateLimitedLogin = false;
+    for (let i = 0; i < 10; i += 1) {
+      const res = await invokeApp('/api/auth/login', {
+        method: 'POST',
+        body: { email: 'invalid-email', password: '' },
+      });
+      if (res.status === 429) {
+        rateLimitedLogin = true;
+        break;
+      }
+      assert.equal(res.status, 400);
+    }
+    assert.equal(rateLimitedLogin, true);
   });
 
   it('blocks unauthenticated access to all protected module routes with 401', async () => {

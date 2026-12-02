@@ -3,6 +3,7 @@ import { SessionStatus } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { logAudit } from '../lib/audit';
+import { completeExpiredActiveSessions } from '../lib/sessionLifecycle';
 import { requireAuth, requireRole } from '../middleware/auth';
 
 const router = Router();
@@ -36,6 +37,8 @@ const enrollStudentsSchema = z.object({
 });
 
 router.get('/', async (req: Request, res: Response) => {
+  await completeExpiredActiveSessions();
+
   const statusParam = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : '';
   const bucket = typeof req.query.bucket === 'string' ? req.query.bucket : '';
   const validStatuses: SessionStatus[] = ['SCHEDULED', 'ACTIVE', 'COMPLETED', 'CANCELLED'];

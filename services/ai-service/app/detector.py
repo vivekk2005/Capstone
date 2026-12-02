@@ -23,31 +23,94 @@ BASE_CLASS_MAP = {
 class VisionService:
     def __init__(self, base_model_path: str, custom_equipment_model_path: str = ""):
         self.base_model_path = base_model_path
-        self.custom_equipment_model_path = custom_equipment_model_path
+        self.custom_equipment_model_path = custom_equipment_model_path.strip()
         self._base_model: Optional[YOLO] = None
         self._custom_model: Optional[YOLO] = None
+        self._loaded_custom_path: Optional[str] = None
+        self._custom_model_error: Optional[str] = None
+        self._custom_mapped_classes: List[str] = []
 
     def _get_base_model(self) -> YOLO:
         if self._base_model is None:
             self._base_model = YOLO(self.base_model_path)
         return self._base_model
 
+    def _extract_mapped_classes(self, model: YOLO) -> List[str]:
+        raw_names = getattr(model, "names", None)
+        if not raw_names:
+            return []
+        values = raw_names.values() if isinstance(raw_names, dict) else raw_names
+        mapped_set = set()
+        for raw in values:
+            mapped = BASE_CLASS_MAP.get(str(raw).strip().lower())
+            if mapped:
+                mapped_set.add(mapped)
+        return sorted(mapped_set)
+
     def _get_custom_model(self) -> Optional[YOLO]:
-        if self.custom_equipment_model_path and os.path.isfile(self.custom_equipment_model_path):
-            if self._custom_model is None:
-                self._custom_model = YOLO(self.custom_equipment_model_path)
+        if not self.custom_equipment_model_path:
+            self._loaded_custom_path = ""
+            self._custom_model = None
+            self._custom_model_error = None
+            self._custom_mapped_classes = []
+            return None
+
+        if self._loaded_custom_path == self.custom_equipment_model_path:
             return self._custom_model
-        return None
+
+        self._loaded_custom_path = self.custom_equipment_model_path
+        if not os.path.isfile(self.custom_equipment_model_path):
+            self._custom_model = None
+            self._custom_mapped_classes = []
+            self._custom_model_error = "Configured custom equipment model weights file was not found."
+            return None
+
+        try:
+            loaded = YOLO(self.custom_equipment_model_path)
+            mapped_classes = self._extract_mapped_classes(loaded)
+            if not mapped_classes:
+                self._custom_model = None
+                self._custom_mapped_classes = []
+                self._custom_model_error = (
+                    "Incompatible custom model: no class names matched supported equipment classes."
+                )
+                return None
+
+            self._custom_model = loaded
+            self._custom_mapped_classes = mapped_classes
+            self._custom_model_error = None
+            return self._custom_model
+        except Exception as exc:
+            self._custom_model = None
+            self._custom_mapped_classes = []
+            self._custom_model_error = f"Failed to load custom model weights: {exc}"
+            return None
+
+    def get_custom_model_status(self) -> Dict[str, Any]:
+        if not self.custom_equipment_model_path:
+            return {
+                "configured": False,
+                "loaded": False,
+                "path": None,
+                "mapped_classes": [],
+                "error": None,
+            }
+
+        custom = self._get_custom_model()
+        return {
+            "configured": True,
+            "loaded": custom is not None,
+            "path": os.path.basename(self.custom_equipment_model_path),
+            "mapped_classes": list(self._custom_mapped_classes),
+            "error": self._custom_model_error,
+        }
 
     def get_supported_classes(self) -> List[str]:
         supported = {"PERSON", "COMPUTER", "MONITOR"}
         custom = self._get_custom_model()
         if custom is not None:
-            names = custom.names.values() if isinstance(custom.names, dict) else custom.names
-            for raw in names:
-                mapped = BASE_CLASS_MAP.get(str(raw).strip().lower())
-                if mapped:
-                    supported.add(mapped)
+            for mapped in self._custom_mapped_classes:
+                supported.add(mapped)
         return sorted(supported)
 
     def _run_model_on_frame(
@@ -66,6 +129,10 @@ class VisionService:
         res = results[0]
         names = res.names
         for box in res.boxes:
+            raw_conf = float(box.conf[0].item())
+            if raw_conf < conf:
+                continue
+
             cls_id = int(box.cls[0].item())
             raw_label = str(names[cls_id]).strip().lower()
             mapped = BASE_CLASS_MAP.get(raw_label)
@@ -78,7 +145,7 @@ class VisionService:
                 continue
 
             x1, y1, x2, y2 = [round(float(v), 2) for v in box.xyxy[0].tolist()]
-            score = round(float(box.conf[0].item()), 4)
+            score = round(raw_conf, 4)
             detections.append(
                 {
                     "category": "PERSON_COUNT" if mapped == "PERSON" else "OBJECT_DETECTION",

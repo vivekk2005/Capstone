@@ -237,21 +237,35 @@ export default function AttendanceReportsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {report.studentReports.map((st) => (
-                      <tr key={st.studentId}>
-                        <td className="px-4 py-2.5">
-                          <p className="font-semibold text-slate-900">{st.fullName}</p>
-                          <p className="font-mono text-[11px] text-slate-500">{st.studentCode}</p>
-                        </td>
-                        <td className="px-4 py-2.5 text-slate-600">{st.courseBatch}</td>
-                        <td className="px-4 py-2.5">
-                          {st.present} / {st.enrolled}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-bold text-emerald-700">
-                          {st.percentage}%
-                        </td>
-                      </tr>
-                    ))}
+                    {report.studentReports.map((st) => {
+                      const isLow = st.enrolled > 0 && st.percentage < 75;
+                      return (
+                        <tr key={st.studentId} className={isLow ? "bg-rose-50/60" : undefined}>
+                          <td className="px-4 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <p className="font-semibold text-slate-900">{st.fullName}</p>
+                              {isLow && (
+                                <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                                  Low (&lt;75%)
+                                </span>
+                              )}
+                            </div>
+                            <p className="font-mono text-[11px] text-slate-500">{st.studentCode}</p>
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-600">{st.courseBatch}</td>
+                          <td className="px-4 py-2.5">
+                            {st.present} / {st.enrolled}
+                          </td>
+                          <td
+                            className={`px-4 py-2.5 text-right font-bold ${
+                              isLow ? "text-rose-700" : "text-emerald-700"
+                            }`}
+                          >
+                            {st.percentage}%
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

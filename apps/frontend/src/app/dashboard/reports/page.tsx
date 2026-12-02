@@ -36,6 +36,7 @@ interface OverviewResponse {
     aiEstimateFindingsCount: number;
     humanConfirmedIssuesCount: number;
     openAlertsCount: number;
+    lowAttendanceCount?: number;
   };
   charts: {
     attendanceChart: {
@@ -59,6 +60,15 @@ interface OverviewResponse {
     estimatedOccupancy: number | null;
     capacityStatus: string | null;
     observedAt: string | null;
+  }[];
+  lowAttendanceStudents?: {
+    studentId: string;
+    studentCode: string;
+    fullName: string;
+    courseBatch: string;
+    enrolled: number;
+    present: number;
+    percentage: number;
   }[];
   recentInspections: {
     id: string;
@@ -451,6 +461,51 @@ export default function ReportsAnalyticsPage() {
                 </table>
               </div>
             </div>
+
+            {data.lowAttendanceStudents && data.lowAttendanceStudents.length > 0 && (
+              <div className="overflow-hidden rounded-xl border border-rose-200 bg-white shadow-sm">
+                <div className="flex items-center justify-between border-b border-rose-200 bg-rose-50/70 px-5 py-3.5">
+                  <div>
+                    <h2 className="text-sm font-bold text-rose-900">
+                      Low-Attendance Watchlist (&lt; 75%)
+                    </h2>
+                    <p className="text-[11px] text-rose-700">
+                      Students below the 75% attendance threshold in the selected report scope
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-xs font-bold text-rose-800">
+                    {data.lowAttendanceStudents.length} Flagged
+                  </span>
+                </div>
+                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-500">
+                    <tr>
+                      <th className="px-4 py-2.5">Student</th>
+                      <th className="px-4 py-2.5">Batch</th>
+                      <th className="px-4 py-2.5">Attended / Enrolled</th>
+                      <th className="px-4 py-2.5 text-right">Attendance %</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {data.lowAttendanceStudents.map((st) => (
+                      <tr key={st.studentId} className="bg-rose-50/30">
+                        <td className="px-4 py-2.5">
+                          <p className="font-semibold text-slate-900">{st.fullName}</p>
+                          <p className="font-mono text-[11px] text-slate-500">{st.studentCode}</p>
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-600">{st.courseBatch}</td>
+                        <td className="px-4 py-2.5">
+                          {st.present} / {st.enrolled}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-bold text-rose-700">
+                          {st.percentage}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </>
         )}
       </div>

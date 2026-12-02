@@ -31,6 +31,12 @@ interface StaffSummaryCounts {
   openAlertsCount: number;
 }
 
+interface StudentSummary {
+  totalSessions: number;
+  attendedCount: number;
+  percentage: number;
+}
+
 const ROLE_SUMMARY: Record<
   UserRole,
   { heading: string; description: string; capabilities: string[] }
@@ -42,7 +48,7 @@ const ROLE_SUMMARY: Record<
     capabilities: [
       "Create, activate, and deactivate user accounts across all 4 roles",
       "Monitor security audit logs for logins, role changes, and attendance actions",
-      "Access all core management, AI analysis, and reporting modules (Phases 3–7)",
+      "Access all attendance, AI monitoring, compliance, and analytics modules",
     ],
   },
   INSTRUCTOR: {
@@ -50,8 +56,8 @@ const ROLE_SUMMARY: Record<
     description:
       "Manage scheduled training sessions, generate time-limited QR attendance tokens, and review session attendance records.",
     capabilities: [
-      "Create sessions and issue time-limited QR codes (Phase 3–4)",
-      "View enrolled student lists and attendance summaries (Phase 4)",
+      "Create sessions and issue time-limited QR attendance codes",
+      "View enrolled student rosters and batch attendance summaries",
       "Manage personal profile and account security",
     ],
   },
@@ -60,8 +66,8 @@ const ROLE_SUMMARY: Record<
     description:
       "Monitor classroom capacity estimates, inspect equipment observations, confirm or reject AI findings, and track maintenance tasks.",
     capabilities: [
-      "Review AI occupancy & equipment estimates alongside human inspections (Phases 5–6)",
-      "Create and resolve facility maintenance tasks (Phase 6)",
+      "Review AI occupancy & equipment estimates alongside human inspections",
+      "Create and resolve facility maintenance tasks",
       "Keep AI predictions separate from confirmed compliance issues",
     ],
   },
@@ -70,7 +76,7 @@ const ROLE_SUMMARY: Record<
     description:
       "View your enrollment profile, check in to active sessions via time-limited QR codes, and track your attendance records.",
     capabilities: [
-      "Scan session QR codes for verified check-in (Phase 4)",
+      "Scan session QR codes for verified check-in",
       "Review personal batch details and attendance history",
       "Restricted from administrative, staff inspection, and other students' records",
     ],
@@ -80,13 +86,27 @@ const ROLE_SUMMARY: Record<
 export default function DashboardHomePage() {
   const { user } = useAuth();
   const [counts, setCounts] = useState<StaffSummaryCounts | null>(null);
+  const [studentSummary, setStudentSummary] = useState<StudentSummary | null>(null);
 
   useEffect(() => {
-    if (user && user.role !== "STUDENT") {
+    if (!user) return;
+    let cancelled = false;
+    if (user.role === "STUDENT") {
+      apiFetch<{ summary: StudentSummary }>("/attendance/my")
+        .then((res) => {
+          if (!cancelled) setStudentSummary(res.summary);
+        })
+        .catch(() => undefined);
+    } else {
       apiFetch<{ counts: StaffSummaryCounts }>("/reports/overview")
-        .then((res) => setCounts(res.counts))
+        .then((res) => {
+          if (!cancelled) setCounts(res.counts);
+        })
         .catch(() => undefined);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [user]);
 
   return (
@@ -113,6 +133,51 @@ export default function DashboardHomePage() {
                 <p className="text-xs text-slate-500">Pending Maint. / Open Alerts</p>
                 <p className="mt-1 text-xl font-bold text-amber-700">
                   {counts.pendingMaintenance} / {counts.openAlertsCount}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {studentSummary && (
+            <div className="grid gap-3 sm:grid-cols-4">
+              <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+                <p className="text-xs text-slate-500">Enrolled Sessions</p>
+                <p className="mt-1 text-xl font-bold text-slate-900">
+                  {studentSummary.totalSessions}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+                <p className="text-xs text-slate-500">Sessions Attended</p>
+                <p className="mt-1 text-xl font-bold text-emerald-700">
+                  {studentSummary.attendedCount}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+                <p className="text-xs text-slate-500">Attendance Rate</p>
+                <p
+                  className={`mt-1 text-xl font-bold ${
+                    studentSummary.totalSessions > 0 && studentSummary.percentage < 75
+                      ? "text-rose-700"
+                      : "text-indigo-700"
+                  }`}
+                >
+                  {studentSummary.percentage}%
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+                <p className="text-xs text-slate-500">Attendance Standing</p>
+                <p
+                  className={`mt-1 text-sm font-bold ${
+                    studentSummary.totalSessions > 0 && studentSummary.percentage < 75
+                      ? "text-rose-700"
+                      : "text-emerald-700"
+                  }`}
+                >
+                  {studentSummary.totalSessions === 0
+                    ? "No Sessions Yet"
+                    : studentSummary.percentage < 75
+                    ? "Below 75% Target"
+                    : "On Track (>= 75%)"}
                 </p>
               </div>
             </div>
@@ -342,11 +407,11 @@ export default function DashboardHomePage() {
           <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-900">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
             <div>
-              <p className="font-semibold">Phase 7 Active — Full Platform Analytics &amp; Reports Ready</p>
+              <p className="font-semibold">AI Verification &amp; Privacy Notice</p>
               <p className="mt-0.5 text-amber-800">
-                This platform avoids face recognition and continuous CCTV surveillance in v1. All
-                future AI outputs (Phase 5+) will be clearly labeled as estimates requiring human
-                review before compliance or safety decisions are recorded.
+                CentreGuard AI avoids facial recognition and continuous CCTV surveillance. Automated
+                vision outputs are recorded as estimates requiring authorized staff review before
+                compliance or safety decisions are finalized.
               </p>
             </div>
           </div>

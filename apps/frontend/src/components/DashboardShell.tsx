@@ -141,12 +141,32 @@ export default function DashboardShell({
   const [mobileOpen, setMobileOpen] = useState(false);
   const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [openAlertsCount, setOpenAlertsCount] = useState(0);
 
   useEffect(() => {
     if (!loading && !user) {
       router.replace("/login");
     }
   }, [loading, user, router]);
+
+  useEffect(() => {
+    if (!user || !["ADMIN", "FACILITY_MANAGER", "INSTRUCTOR"].includes(user.role)) return;
+    let cancelled = false;
+    import("@/lib/api")
+      .then(({ apiFetch }) =>
+        apiFetch<{ notifications: { id: string }[] }>("/notifications?resolved=false")
+      )
+      .then((res) => {
+        if (!cancelled) {
+          setOpenAlertsCount(res.notifications.length);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, pathname]);
 
   if (loading) {
     return (
@@ -200,7 +220,7 @@ export default function DashboardShell({
             </div>
             <div>
               <p className="text-sm font-bold leading-tight text-slate-900">CentreGuard AI</p>
-              <p className="text-[11px] font-medium text-slate-500">Single-Centre Prototype</p>
+              <p className="text-[11px] font-medium text-slate-500">Compliance Portal</p>
             </div>
           </Link>
           <button
@@ -268,6 +288,20 @@ export default function DashboardShell({
           </div>
 
           <div className="flex items-center gap-2.5 sm:gap-3">
+            {["ADMIN", "FACILITY_MANAGER", "INSTRUCTOR"].includes(user.role) && (
+              <Link
+                href="/dashboard/alerts"
+                aria-label={`Open alerts (${openAlertsCount} unresolved)`}
+                className="relative inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-600 transition-colors hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700"
+              >
+                <Bell className="h-4 w-4" />
+                {openAlertsCount > 0 && (
+                  <span className="absolute -right-1.5 -top-1.5 inline-flex min-w-5 items-center justify-center rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white">
+                    {openAlertsCount > 99 ? "99+" : openAlertsCount}
+                  </span>
+                )}
+              </Link>
+            )}
             <div className="hidden text-right sm:block">
               <p className="text-sm font-semibold text-slate-900">{user.fullName}</p>
               <p className="text-xs text-slate-500">{user.email}</p>

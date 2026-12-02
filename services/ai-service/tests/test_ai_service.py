@@ -57,10 +57,13 @@ class AiServiceTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.upload_root = Path(self.temp_dir.name).resolve()
         self.orig_upload_root = settings.allowed_upload_root
+        self.orig_custom_path = vision_service.custom_equipment_model_path
         settings.allowed_upload_root = str(self.upload_root)
+        vision_service.custom_equipment_model_path = ""
 
     def tearDown(self):
         settings.allowed_upload_root = self.orig_upload_root
+        vision_service.custom_equipment_model_path = self.orig_custom_path
         self.temp_dir.cleanup()
 
     def test_root_and_health_endpoints(self):
@@ -73,6 +76,8 @@ class AiServiceTests(unittest.TestCase):
         self.assertIn("PERSON", health_payload["supported_classes"])
         self.assertIn("COMPUTER", health_payload["supported_classes"])
         self.assertIn("MONITOR", health_payload["supported_classes"])
+        self.assertEqual(health_payload["custom_model_status"]["configured"], False)
+        self.assertEqual(health_payload["custom_model_status"]["loaded"], False)
 
     def test_path_traversal_and_missing_files_are_blocked(self):
         outside_file = self.upload_root.parent / "outside_test_file.png"
@@ -102,8 +107,8 @@ class AiServiceTests(unittest.TestCase):
             analyze_media(req)
         self.assertEqual(ctx.exception.status_code, 400)
 
-    def test_analyze_image_with_occupancy_and_equipment_filtering(self):
-        image_path = self.upload_root / "classroom.png"
+    def test_confidence_threshold_changes_detection_output(self):
+        image_path = self.upload_root / "classroom_threshold.png"
         blank = np.zeros((240, 320, 3), dtype=np.uint8)
         self.assertTrue(cv2.imwrite(str(image_path), blank))
 
@@ -113,24 +118,36 @@ class AiServiceTests(unittest.TestCase):
                 FakeBox(0, 0.91, [10.0, 20.0, 60.0, 120.0]),
                 FakeBox(0, 0.82, [80.0, 20.0, 130.0, 120.0]),
                 FakeBox(63, 0.77, [150.0, 80.0, 210.0, 140.0]),
-                FakeBox(62, 0.25, [220.0, 50.0, 290.0, 110.0]),  # below 0.35 threshold
+                FakeBox(62, 0.25, [220.0, 50.0, 290.0, 110.0]),
             ],
         )
 
         with patch.object(vision_service, "_get_base_model", return_value=fake_model), patch.object(
             vision_service, "_get_custom_model", return_value=None
         ):
-            combined = analyze_media(
+            low_thresh = analyze_media(
                 AnalyzeRequest(
                     file_path=str(image_path),
                     media_type="IMAGE",
                     task_type="COMBINED",
-                    confidence_threshold=0.35,
+                    confidence_threshold=0.20,
                 )
             )
-            self.assertEqual(combined["people_count"], 2)
-            self.assertEqual(combined["equipment_counts"], {"COMPUTER": 1})
-            self.assertEqual(len(combined["detections"]), 3)
+            self.assertEqual(low_thresh["people_count"], 2)
+            self.assertEqual(low_thresh["equipment_counts"], {"COMPUTER": 1, "MONITOR": 1})
+            self.assertEqual(len(low_thresh["detections"]), 4)
+
+            high_thresh = analyze_media(
+                AnalyzeRequest(
+                    file_path=str(image_path),
+                    media_type="IMAGE",
+                    task_type="COMBINED",
+                    confidence_threshold=0.85,
+                )
+            )
+            self.assertEqual(high_thresh["people_count"], 1)
+            self.assertEqual(high_thresh["equipment_counts"], {})
+            self.assertEqual(len(high_thresh["detections"]), 1)
 
             occupancy_only = analyze_media(
                 AnalyzeRequest(
@@ -142,6 +159,72 @@ class AiServiceTests(unittest.TestCase):
             )
             self.assertEqual(occupancy_only["people_count"], 2)
             self.assertEqual(occupancy_only["equipment_counts"], {})
+
+    def test_custom_equipment_model_validation_and_detection(self):
+        # Missing file handled gracefully
+        vision_service.custom_equipment_model_path = str(self.upload_root / "missing_custom.pt")
+        missing_status = vision_service.get_custom_model_status()
+        self.assertTrue(missing_status["configured"])
+        self.assertFalse(missing_status["loaded"])
+        self.assertIn("not found", missing_status["error"])
+        self.assertEqual(vision_service.get_supported_classes(), ["COMPUTER", "MONITOR", "PERSON"])
+
+        # Incompatible weights file (unmapped classes) handled gracefully
+        bad_weights = self.upload_root / "incompatible.pt"
+        bad_weights.write_bytes(b"stub")
+        vision_service.custom_equipment_model_path = str(bad_weights)
+        incompatible_model = FakeYoloModel(names={0: "banana", 1: "bicycle"}, boxes=[])
+        with patch("app.detector.YOLO", return_value=incompatible_model):
+            incomp_status = vision_service.get_custom_model_status()
+            self.assertFalse(incomp_status["loaded"])
+            self.assertIn("Incompatible custom model", incomp_status["error"])
+            self.assertEqual(
+                vision_service.get_supported_classes(), ["COMPUTER", "MONITOR", "PERSON"]
+            )
+
+        # Valid custom weights unlock PROJECTOR and FIRE_EXTINGUISHER detection
+        good_weights = self.upload_root / "safety_equipment.pt"
+        good_weights.write_bytes(b"stub")
+        vision_service.custom_equipment_model_path = str(good_weights)
+
+        image_path = self.upload_root / "lab_with_projector.png"
+        self.assertTrue(cv2.imwrite(str(image_path), np.zeros((240, 320, 3), dtype=np.uint8)))
+
+        base_fake = FakeYoloModel(
+            names={0: "person"},
+            boxes=[FakeBox(0, 0.90, [10.0, 20.0, 50.0, 100.0])],
+        )
+        custom_fake = FakeYoloModel(
+            names={0: "projector", 1: "fire_extinguisher"},
+            boxes=[
+                FakeBox(0, 0.84, [120.0, 20.0, 180.0, 60.0]),
+                FakeBox(1, 0.79, [250.0, 100.0, 290.0, 210.0]),
+            ],
+        )
+
+        with patch("app.detector.YOLO", return_value=custom_fake), patch.object(
+            vision_service, "_get_base_model", return_value=base_fake
+        ):
+            status = vision_service.get_custom_model_status()
+            self.assertTrue(status["loaded"])
+            self.assertEqual(status["mapped_classes"], ["FIRE_EXTINGUISHER", "PROJECTOR"])
+            self.assertEqual(
+                vision_service.get_supported_classes(),
+                ["COMPUTER", "FIRE_EXTINGUISHER", "MONITOR", "PERSON", "PROJECTOR"],
+            )
+
+            res = analyze_media(
+                AnalyzeRequest(
+                    file_path=str(image_path),
+                    media_type="IMAGE",
+                    task_type="COMBINED",
+                    confidence_threshold=0.35,
+                )
+            )
+            self.assertEqual(res["people_count"], 1)
+            self.assertEqual(
+                res["equipment_counts"], {"PROJECTOR": 1, "FIRE_EXTINGUISHER": 1}
+            )
 
     def test_analyze_video_samples_frames_and_computes_peak_occupancy(self):
         video_path = self.upload_root / "clip.avi"
